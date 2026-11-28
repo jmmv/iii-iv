@@ -41,6 +41,9 @@ pub struct User {
     /// Whether the account has verified its email address.
     pub is_active: bool,
 
+    /// Whether the user can access system administration.
+    pub is_admin: bool,
+
     /// Time of last login of the user.  None if the user has never logged in.
     pub last_login: Option<OffsetDateTime>,
 }
@@ -55,6 +58,7 @@ impl User {
             email,
             coupon: None,
             is_active: false,
+            is_admin: false,
             last_login: None,
         }
     }
@@ -95,6 +99,7 @@ mod tests {
         assert_eq!(&email_address!("a@example.com"), &user.email);
         assert!(user.coupon.is_none());
         assert!(!user.is_active);
+        assert!(!user.is_admin);
         assert!(user.last_login.is_none());
 
         let user = user

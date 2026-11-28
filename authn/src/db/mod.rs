@@ -266,12 +266,14 @@ impl TryFrom<PgRow> for User {
         let email: String = row.try_get("email").map_err(postgres::map_sqlx_error)?;
         let coupon: Option<String> = row.try_get("coupon").map_err(postgres::map_sqlx_error)?;
         let is_active = row.try_get("is_active").map_err(postgres::map_sqlx_error)?;
+        let is_admin = row.try_get("is_admin").map_err(postgres::map_sqlx_error)?;
         let last_login: Option<OffsetDateTime> =
             row.try_get("last_login").map_err(postgres::map_sqlx_error)?;
 
         let username = username.map(Username::new).transpose()?;
         let mut user = User::new(id, username, EmailAddress::new(email)?);
         user.is_active = is_active;
+        user.is_admin = is_admin;
         if let Some(coupon) = coupon {
             user = user.with_coupon(CouponName::new(coupon)?);
         }
@@ -320,6 +322,7 @@ impl TryFrom<SqliteRow> for User {
         let email: String = row.try_get("email").map_err(sqlite::map_sqlx_error)?;
         let coupon: Option<String> = row.try_get("coupon").map_err(sqlite::map_sqlx_error)?;
         let is_active = row.try_get("is_active").map_err(sqlite::map_sqlx_error)?;
+        let is_admin = row.try_get("is_admin").map_err(sqlite::map_sqlx_error)?;
         let last_login_secs: Option<i64> =
             row.try_get("last_login_secs").map_err(sqlite::map_sqlx_error)?;
         let last_login_nsecs: Option<i64> =
@@ -328,6 +331,7 @@ impl TryFrom<SqliteRow> for User {
         let username = username.map(Username::new).transpose()?;
         let mut user = User::new(id, username, EmailAddress::new(email)?);
         user.is_active = is_active;
+        user.is_admin = is_admin;
         if let Some(coupon) = coupon {
             user = user.with_coupon(CouponName::new(coupon)?);
         }
