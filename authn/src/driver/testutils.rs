@@ -184,7 +184,7 @@ impl<H: AuthnHooks> TestContext<H> {
         let password = password!("test0password");
         self.create_active_user(&username).await;
 
-        let (response, _, _output) = self
+        let (response, _, _, _output) = self
             .driver
             .clone()
             .login(username.as_str().to_owned(), password, TEST_SESSION_MAX_AGE)

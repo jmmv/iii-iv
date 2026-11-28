@@ -610,7 +610,7 @@ mod tests {
         let username = username!("username");
         context.create_active_user(&username).await;
 
-        let (session, _, NO_EXTENSIONS) = context
+        let (session, _, _, NO_EXTENSIONS) = context
             .driver()
             .login(
                 username.as_str().to_owned(),
