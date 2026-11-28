@@ -46,6 +46,7 @@ use std::time::Duration;
 use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 
+mod account;
 mod activate;
 mod change_password;
 mod delete_account;

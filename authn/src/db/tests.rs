@@ -68,6 +68,18 @@ async fn test_coupon_redemption(ex: &mut Executor) {
     assert_eq!(DbError::NotFound, redeem_coupon(ex, &coupon_name!("UNKNOWN")).await.unwrap_err());
 }
 
+async fn test_set_user_admin(ex: &mut Executor) {
+    let mut user = create_simple_user(ex, "owner").await;
+    let other = create_simple_user(ex, "other").await;
+    assert!(!user.is_admin);
+    for is_admin in [true, false] {
+        set_user_admin(ex, user.id, is_admin).await.unwrap();
+        user.is_admin = is_admin;
+        assert_eq!(user, get_user_by_id(ex, user.id).await.unwrap());
+        assert_eq!(other, get_user_by_id(ex, other.id).await.unwrap());
+    }
+}
+
 async fn test_put_user_ok(ex: &mut Executor) {
     let user = User::new(
         Uuid::parse_str("3f6333ef-443c-4528-88b7-d369675a2884").unwrap(),
@@ -748,6 +760,7 @@ macro_rules! generate_db_tests [
             test_coupons_ok,
             test_coupon_redemption,
             test_put_user_ok,
+            test_set_user_admin,
             test_user_default_inactive,
             test_user_with_coupon,
             test_user_without_username,

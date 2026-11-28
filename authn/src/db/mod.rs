@@ -114,6 +114,39 @@ impl TryFrom<SqliteRow> for Coupon {
     }
 }
 
+/// Updates administrative privileges for test setup.
+#[cfg(test)]
+pub(crate) async fn set_user_admin(
+    ex: &mut Executor,
+    user_id: Uuid,
+    is_admin: bool,
+) -> DbResult<()> {
+    match ex {
+        #[cfg(feature = "postgres")]
+        Executor::Postgres(ex) => {
+            sqlx::query("UPDATE users SET is_admin = $1 WHERE id = $2")
+                .bind(is_admin)
+                .bind(user_id)
+                .execute(ex)
+                .await
+                .map_err(postgres::map_sqlx_error)?;
+        }
+
+        Executor::Sqlite(ex) => {
+            sqlx::query("UPDATE users SET is_admin = ? WHERE id = ?")
+                .bind(is_admin)
+                .bind(user_id)
+                .execute(ex)
+                .await
+                .map_err(sqlite::map_sqlx_error)?;
+        }
+
+        #[allow(unused)]
+        _ => unreachable!(),
+    }
+    Ok(())
+}
+
 /// Creates a coupon for use by tests of services embedding authn.
 #[cfg(any(test, feature = "testutils"))]
 pub async fn create_coupon(ex: &mut Executor, coupon: &Coupon) -> DbResult<()> {
