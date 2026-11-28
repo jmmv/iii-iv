@@ -36,6 +36,9 @@ pub struct LoginResponse {
     /// Maximum age of the created session.  The client can use this to set up cookie expiration
     /// times to match.
     pub session_max_age: Duration,
+
+    /// Whether the authenticated user has system administrator privileges.
+    pub is_admin: bool,
 }
 
 /// Parameters to customize a login request.
@@ -56,7 +59,7 @@ pub(crate) async fn handler<H: AuthnHooks>(
     let (username, password) = get_basic_auth(&headers, realm)
         .map_err(|_| RestError::unauthorized("Basic", realm, "Invalid login credentials"))?;
 
-    let (session, session_max_age, output) = driver
+    let (session, session_max_age, is_admin, output) = driver
         .login(username, password, request.max_age.map(Duration::from_secs))
         .await
         .map_err(|error| {
@@ -64,7 +67,7 @@ pub(crate) async fn handler<H: AuthnHooks>(
                 RestError::unauthorized("Basic", realm, "Invalid login credentials")
             })
         })?;
-    let response = LoginResponse { access_token: session.access_token, session_max_age };
+    let response = LoginResponse { access_token: session.access_token, session_max_age, is_admin };
 
     Ok(JsonMultipart(response, output))
 }
@@ -128,9 +131,24 @@ mod tests {
             .expect_json::<LoginResponse>()
             .await;
 
+        assert!(!response.is_admin);
         assert!(context.session_exists(&response.access_token).await);
         assert!(context.user_exists(&context.whoami()).await);
         assert_eq!(4182, response.session_max_age.as_secs());
+    }
+
+    #[tokio::test]
+    async fn test_ok_admin() {
+        let mut context = TestContextBuilder::new().build().await;
+        context.create_whoami_user().await;
+        context.make_whoami_admin().await;
+        let response = OneShotBuilder::new(context.app(), route())
+            .with_basic_auth(context.whoami().as_str(), context.whoami_password().as_str())
+            .send_empty()
+            .await
+            .expect_json::<LoginResponse>()
+            .await;
+        assert!(response.is_admin);
     }
 
     #[tokio::test]
@@ -145,6 +163,7 @@ mod tests {
             .expect_json::<LoginResponse>()
             .await;
 
+        assert!(!response.is_admin);
         assert!(context.session_exists(&response.access_token).await);
     }
 

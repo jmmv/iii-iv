@@ -234,7 +234,7 @@ mod tests {
         let username = username!("test");
 
         let token1 = context.do_test_login(username.clone()).await;
-        let (session2, _, NO_EXTENSIONS) = context
+        let (session2, _, _, NO_EXTENSIONS) = context
             .driver()
             .login(
                 username.as_str().to_owned(),
@@ -301,7 +301,7 @@ mod tests {
         .await;
         let username = username!("test");
         let token1 = first.do_test_login(username.clone()).await;
-        let (session2, _, NO_EXTENSIONS) = second
+        let (session2, _, _, NO_EXTENSIONS) = second
             .driver()
             .login(
                 username.as_str().to_owned(),
@@ -347,7 +347,7 @@ mod tests {
         .await;
         let username = username!("test");
         let token1 = first.do_test_login(username.clone()).await;
-        let (session2, _, NO_EXTENSIONS) = second
+        let (session2, _, _, NO_EXTENSIONS) = second
             .driver()
             .login(
                 username.as_str().to_owned(),

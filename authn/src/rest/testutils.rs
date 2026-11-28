@@ -111,6 +111,13 @@ pub(crate) struct TestContext {
 
 #[cfg(test)]
 impl TestContext {
+    /// Grants administrative privileges to the test account.
+    pub(crate) async fn make_whoami_admin(&self) {
+        let mut ex = self.db.ex().await.unwrap();
+        let Executor::Sqlite(connection) = &mut ex else { unreachable!() };
+        sqlx::query("UPDATE users SET is_admin = TRUE").execute(connection).await.unwrap();
+    }
+
     /// Advances the shared authentication clock.
     pub(crate) fn advance_clock(&self, elapsed: Duration) {
         self.clock.advance(elapsed);

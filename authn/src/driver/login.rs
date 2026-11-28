@@ -171,7 +171,7 @@ impl<H: AuthnHooks> AuthnDriver<H> {
         admitted_user: User,
         verified: bool,
         max_age: Duration,
-    ) -> DriverResult<(Session, H::LoginOutput)> {
+    ) -> DriverResult<(Session, bool, H::LoginOutput)> {
         let (mut tx, user, now) = self.authorize_user(admitted_user, verified).await?;
         db::clear_failures(tx.ex(), user.id, FailureOperation::Login).await?;
         let access_token = AccessToken::generate();
@@ -185,8 +185,9 @@ impl<H: AuthnHooks> AuthnDriver<H> {
 
         tx.commit().await?;
 
+        let is_admin = user.is_admin;
         self.maybe_cache_session(user, access_token, expiration_time).await;
-        Ok((session, output))
+        Ok((session, is_admin, output))
     }
 
     /// Logs a user with their configured login identifier, `password`, and an optional session age.
@@ -195,13 +196,13 @@ impl<H: AuthnHooks> AuthnDriver<H> {
         login: String,
         password: Password,
         requested_max_age: Option<Duration>,
-    ) -> DriverResult<(Session, Duration, H::LoginOutput)> {
+    ) -> DriverResult<(Session, Duration, bool, H::LoginOutput)> {
         let max_age =
             requested_max_age.unwrap_or(self.opts.session_max_age).min(self.opts.session_max_age);
 
         let (user, verified) = self.admit_user(login, password).await?;
-        let (session, output) = self.do_login(user, verified, max_age).await?;
-        Ok((session, max_age, output))
+        let (session, is_admin, output) = self.do_login(user, verified, max_age).await?;
+        Ok((session, max_age, is_admin, output))
     }
 }
 
@@ -451,7 +452,7 @@ mod tests {
         let expected_hash = user.password.as_ref().unwrap().as_str().to_owned();
         let (driver, hashes) = with_recording_hasher(context.driver(), true);
         let before = context.driver().now_utc();
-        let (response, _, NO_EXTENSIONS) = driver
+        let (response, _, _, NO_EXTENSIONS) = driver
             .login(username.as_str().to_owned(), password, TEST_SESSION_MAX_AGE)
             .await
             .unwrap();
@@ -503,7 +504,7 @@ mod tests {
 
         let expected_hash = user.password.as_ref().unwrap().as_str().to_owned();
         let (driver, hashes) = with_recording_hasher(context.driver(), true);
-        let (session, _, NO_EXTENSIONS) =
+        let (session, _, _, NO_EXTENSIONS) =
             driver.login(email.as_str().to_owned(), password, TEST_SESSION_MAX_AGE).await.unwrap();
 
         assert_eq!(user.id, session.user_id);
@@ -558,7 +559,7 @@ mod tests {
         .unwrap();
 
         let before = context.driver().now_utc();
-        let (response, _, NO_EXTENSIONS) = context
+        let (response, _, _, NO_EXTENSIONS) = context
             .driver()
             .login(username.as_str().to_owned(), password, TEST_SESSION_MAX_AGE)
             .await
@@ -718,7 +719,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(0, context.driver().sessions_cache.lock().await.len());
-        let (session, _, NO_EXTENSIONS) = context
+        let (session, _, _, NO_EXTENSIONS) = context
             .driver()
             .login(username.as_str().to_owned(), password, TEST_SESSION_MAX_AGE)
             .await
@@ -737,7 +738,7 @@ mod tests {
         let username = username!("hello");
         context.create_active_user(&username).await;
 
-        let (session, actual_max_age, NO_EXTENSIONS) = context
+        let (session, actual_max_age, _, NO_EXTENSIONS) = context
             .driver()
             .login(
                 username.as_str().to_owned(),
