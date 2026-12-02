@@ -62,10 +62,6 @@ pub struct WorkerOptions {
     pub consume_all: bool,
 
     /// Number of times a task is allowed to run before being abandoned.
-    //
-    // TODO(jmmv): This is being used to limit execution for both lost tasks and deferred tasks,
-    // which might not be the right thing to do.  But in order to have two knobs, we would need
-    // separate tracking in the database for their respective counters.
     #[option(default = DEFAULT_MAX_RUNS)]
     pub max_runs: u8,
 
@@ -168,6 +164,16 @@ where
             Ok(task) => match exec(task).await {
                 Ok(msg) => TaskResult::Done(msg),
 
+                Err(ExecError::Deferred { retry_at, reason }) => {
+                    let now = clock.now_utc();
+                    let retry_at = if retry_at <= now {
+                        now + retry_on_error_delay.max(Duration::from_secs(1))
+                    } else {
+                        retry_at
+                    };
+                    TaskResult::Deferred { retry_at, reason }
+                }
+
                 Err(ExecError::Failed(msg)) => TaskResult::Failed(msg),
 
                 Err(ExecError::RetryAfterDelay(only_after, msg)) => {
@@ -225,12 +231,14 @@ where
     ExecFut: Future<Output = ExecResult>,
     T: DeserializeOwned + Send + Sync,
 {
+    let mut deferred = Vec::new();
     loop {
-        let tasks = db::get_runnable_tasks::<T>(
+        let tasks = db::get_runnable_tasks_excluding::<T>(
             &mut db.ex().await?,
             opts.batch_size,
             opts.max_runtime,
             clock.now_utc(),
+            &deferred,
         )
         .await?;
 
@@ -260,6 +268,9 @@ where
         for (id, result) in ids.into_iter().zip(results) {
             match result {
                 Ok(RunResult::Completed(result)) => {
+                    if matches!(result, TaskResult::Deferred { .. }) {
+                        deferred.push(id);
+                    }
                     info!("Task {}: finished with {:?}", id, result);
                 }
 
@@ -420,6 +431,238 @@ mod tests {
         .unwrap();
         assert_eq!(RunResult::LostClaim, result);
         assert!(db::get_tasks::<u8>(&mut db.ex().await.unwrap()).await.unwrap().is_empty());
+    }
+
+    /// Creates an isolated queue with manually advanced time and explicit cycle triggers.
+    async fn deferred_context()
+    -> (Arc<dyn Db + Send + Sync>, Arc<iii_iv_core::clocks::testutils::SettableClock>) {
+        let db: Arc<dyn Db + Send + Sync> =
+            Arc::new(iii_iv_core::db::sqlite::testutils::setup().await);
+        db::init_schema(&mut db.ex().await.unwrap()).await.unwrap();
+        let clock = Arc::new(iii_iv_core::clocks::testutils::SettableClock::new(
+            time::macros::datetime!(2026-12-01 12:00 UTC),
+        ));
+        (db, clock)
+    }
+
+    #[tokio::test]
+    async fn test_deferral_nonfuture_times_and_waits() {
+        use crate::driver::Client;
+        use futures::poll;
+        for default_delay in [Duration::ZERO, Duration::from_secs(60)] {
+            for offset in [-1, 0, 1] {
+                let (db, clock) = deferred_context().await;
+                let now = clock.now_utc();
+                let requested = now + time::Duration::seconds(offset);
+                let expected = if offset <= 0 {
+                    now + default_delay.max(Duration::from_secs(1))
+                } else {
+                    requested
+                };
+                let id =
+                    db::put_new_task(&mut db.ex().await.unwrap(), &1u8, now, None).await.unwrap();
+                let opts = WorkerOptions {
+                    max_runs: 1,
+                    retry_on_error_delay: default_delay,
+                    ..Default::default()
+                };
+                loop_once::<u8, _, _>(db.clone(), clock.clone(), &opts, |_| async move {
+                    Err(ExecError::Deferred { retry_at: requested, reason: "busy".to_owned() })
+                })
+                .await
+                .unwrap();
+                let result = TaskResult::Deferred { retry_at: expected, reason: "busy".to_owned() };
+                let mut client = Client::<u8>::new(clock.clone());
+                assert_eq!(
+                    Some(result.clone()),
+                    client.poll(&mut db.ex().await.unwrap(), id).await.unwrap()
+                );
+                assert_eq!(
+                    result,
+                    client.wait_once(db.clone(), id, Duration::from_millis(1)).await.unwrap()
+                );
+                let mut other_client = client.clone();
+                let mut wait = Box::pin(client.wait(db.clone(), id, Duration::from_millis(1)));
+                let ids = [id];
+                let mut wait_all = Box::pin(other_client.wait_all(
+                    db.clone(),
+                    &ids,
+                    now,
+                    Duration::from_millis(1),
+                ));
+                assert!(poll!(&mut wait).is_pending());
+                assert!(poll!(&mut wait_all).is_pending());
+                clock.set(expected);
+                let candidates = db::get_runnable_tasks::<u8>(
+                    &mut db.ex().await.unwrap(),
+                    1,
+                    opts.max_runtime,
+                    expected,
+                )
+                .await
+                .unwrap();
+                assert_eq!(0, candidates[0].runs);
+                loop_once::<u8, _, _>(db.clone(), clock.clone(), &opts, |_| async { Ok(None) })
+                    .await
+                    .unwrap();
+                assert_eq!(TaskResult::Done(None), wait.await.unwrap());
+                assert_eq!(Some(&TaskResult::Done(None)), wait_all.await.unwrap().get(&id));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_deferral_cycle_exclusions_and_batch_limit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for consume_all in [false, true] {
+            let (db, clock) = deferred_context().await;
+            let now = clock.now_utc();
+            for task in 0..7u8 {
+                db::put_new_task(
+                    &mut db.ex().await.unwrap(),
+                    &task,
+                    now + Duration::from_millis(u64::from(task)),
+                    None,
+                )
+                .await
+                .unwrap();
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let unrelated = Arc::new(AtomicUsize::new(0));
+            let opts = WorkerOptions {
+                batch_size: 2,
+                consume_all,
+                retry_on_error_delay: Duration::from_secs(1),
+                ..Default::default()
+            };
+            loop_once::<u8, _, _>(db.clone(), clock.clone(), &opts, {
+                let calls = calls.clone();
+                let unrelated = unrelated.clone();
+                let clock = clock.clone();
+                move |task| {
+                    let calls = calls.clone();
+                    let unrelated = unrelated.clone();
+                    let clock = clock.clone();
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        if task == 6 {
+                            unrelated.fetch_add(1, Ordering::SeqCst);
+                            return Ok(None);
+                        }
+                        clock.advance(Duration::from_secs(60));
+                        Err(ExecError::Deferred {
+                            retry_at: clock.now_utc() + Duration::from_secs(1),
+                            reason: "busy".to_owned(),
+                        })
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(if consume_all { 7 } else { 2 }, calls.load(Ordering::SeqCst));
+            assert_eq!(usize::from(consume_all), unrelated.load(Ordering::SeqCst));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_shared_admission_across_workers() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+        let (db, clock) = deferred_context().await;
+        let now = clock.now_utc();
+        let mut ids = Vec::new();
+        for task in 0..7u8 {
+            ids.push(
+                db::put_new_task(
+                    &mut db.ex().await.unwrap(),
+                    &task,
+                    now + Duration::from_millis(u64::from(task)),
+                    None,
+                )
+                .await
+                .unwrap(),
+            );
+        }
+        let occupied = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let deferred = Arc::new(AtomicUsize::new(0));
+        let exec = {
+            let occupied = occupied.clone();
+            let started = started.clone();
+            let release = release.clone();
+            let admitted = admitted.clone();
+            let deferred = deferred.clone();
+            let clock = clock.clone();
+            move |task: u8| {
+                let occupied = occupied.clone();
+                let started = started.clone();
+                let release = release.clone();
+                let admitted = admitted.clone();
+                let deferred = deferred.clone();
+                let clock = clock.clone();
+                async move {
+                    if task == 6 {
+                        return Ok(None);
+                    }
+                    if occupied
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        deferred.fetch_add(1, Ordering::SeqCst);
+                        return Err(ExecError::Deferred {
+                            retry_at: clock.now_utc() + Duration::from_secs(60),
+                            reason: "shared slot occupied".to_owned(),
+                        });
+                    }
+                    if admitted.fetch_add(1, Ordering::SeqCst) == 0 {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    tokio::task::yield_now().await;
+                    assert!(occupied.swap(false, Ordering::SeqCst));
+                    Ok(None)
+                }
+            }
+        };
+        let opts = WorkerOptions { batch_size: 2, max_runs: 1, ..Default::default() };
+        let first = tokio::spawn({
+            let db = db.clone();
+            let clock = clock.clone();
+            let opts = opts.clone();
+            let exec = exec.clone();
+            async move { loop_once::<u8, _, _>(db, clock, &opts, exec).await }
+        });
+        started.notified().await;
+        let second = tokio::spawn({
+            let db = db.clone();
+            let clock = clock.clone();
+            let opts = opts.clone();
+            let exec = exec.clone();
+            async move { loop_once::<u8, _, _>(db, clock, &opts, exec).await }
+        });
+        second.await.unwrap().unwrap();
+        assert!(occupied.load(Ordering::SeqCst));
+        assert_eq!(5, deferred.load(Ordering::SeqCst));
+        assert_eq!(
+            Some(TaskResult::Done(None)),
+            db::get_result(&mut db.ex().await.unwrap(), ids[6]).await.unwrap()
+        );
+        release.notify_one();
+        first.await.unwrap().unwrap();
+        assert_eq!(1, admitted.load(Ordering::SeqCst));
+        for _ in 0..6 {
+            clock.advance(Duration::from_secs(60));
+            loop_once::<u8, _, _>(db.clone(), clock.clone(), &opts, exec.clone()).await.unwrap();
+        }
+        for id in ids {
+            assert_eq!(
+                Some(TaskResult::Done(None)),
+                db::get_result(&mut db.ex().await.unwrap(), id).await.unwrap()
+            );
+        }
+        assert_eq!(6, admitted.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

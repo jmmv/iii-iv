@@ -145,8 +145,8 @@ where
     /// Waits for task `id` until it has completed execution by polling its state every `period`.
     ///
     /// In other words: wait for tasks to be fully done, and in particular, if a task asks to be
-    /// retried, wait for all necessary retries to happen until the task is done.  Use `wait_once`
-    /// instead to return on the first retry attempt.
+    /// retried or deferred, wait until it reaches a terminal result.  Use `wait_once`
+    /// instead to return on the first retry or admission deferral.
     pub async fn wait(
         &mut self,
         db: Arc<dyn Db + Send + Sync>,
@@ -157,7 +157,7 @@ where
             match db.ex().await {
                 Ok(mut ex) => {
                     match self.poll(&mut ex, id).await? {
-                        None | Some(TaskResult::Retry(_, _)) => (),
+                        None | Some(TaskResult::Deferred { .. } | TaskResult::Retry(_, _)) => (),
                         Some(result) => break Ok(result),
                     }
 
@@ -202,7 +202,7 @@ where
         &mut self,
         db: Arc<dyn Db + Send + Sync>,
         ids: &[Uuid],
-        mut since: OffsetDateTime,
+        since: OffsetDateTime,
         period: Duration,
     ) -> DriverResult<HashMap<Uuid, TaskResult>> {
         let mut ids = {
@@ -218,6 +218,9 @@ where
             let partial = db::get_results_since(&mut db.ex().await?, since).await?;
 
             for (id, result) in partial {
+                if matches!(result, TaskResult::Deferred { .. } | TaskResult::Retry(_, _)) {
+                    continue;
+                }
                 if !ids.remove(&id) {
                     // Ignore this result given that the caller didn't ask for it.
                     continue;
@@ -237,7 +240,6 @@ where
 
             self.maybe_notify_worker().await;
 
-            since += period;
             self.clock.sleep(period).await;
         }
         Ok(results)

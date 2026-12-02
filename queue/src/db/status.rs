@@ -36,6 +36,9 @@ pub(super) enum TaskStatus {
 
     /// The task was abandoned and the reason for the failure is in `reason`.
     Abandoned = 4,
+
+    /// Admission was unavailable; the task is pending until `only_after`.
+    Deferred = 5,
 }
 
 /// Converts a task result into the separate fields to be stored into the database.
@@ -43,17 +46,21 @@ pub(super) fn result_to_status(
     result: &TaskResult,
 ) -> (TaskStatus, Option<&str>, Option<OffsetDateTime>) {
     match result {
+        TaskResult::Abandoned(reason) => (TaskStatus::Abandoned, Some(reason), None),
+        TaskResult::Deferred { retry_at, reason } => {
+            (TaskStatus::Deferred, Some(reason), Some(*retry_at))
+        }
         TaskResult::Done(msg) => (TaskStatus::Done, msg.as_deref(), None),
-        TaskResult::Failed(e) => (TaskStatus::Failed, Some(e), None),
-        TaskResult::Retry(only_after, msg) => (TaskStatus::Runnable, Some(msg), Some(*only_after)),
-        TaskResult::Abandoned(e) => (TaskStatus::Abandoned, Some(e), None),
+        TaskResult::Failed(reason) => (TaskStatus::Failed, Some(reason), None),
+        TaskResult::Retry(retry_at, reason) => {
+            (TaskStatus::Runnable, Some(reason), Some(*retry_at))
+        }
     }
 }
 
 /// Parses a status `code`/`reason` pair as extracted from the database into a `TaskResult`.
 ///
-/// If the task is still running, there is no result yet, unless the task has been deferred after
-/// a retry, in which case there will be a result.
+/// Pending retries and admission deferrals have results; an active claim has none.
 ///
 /// The `id` is used for error reporting reasons only.
 pub(super) fn status_to_result(
@@ -64,16 +71,20 @@ pub(super) fn status_to_result(
     only_after: Option<OffsetDateTime>,
 ) -> DbResult<Option<TaskResult>> {
     match code {
-        x if x == (TaskStatus::Runnable as i8) => match (runs, only_after) {
-            (0, _) => Ok(None),
-            (runs, Some(only_after)) => match reason {
-                Some(reason) => Ok(Some(TaskResult::Retry(only_after, reason))),
-                None => Err(DbError::DataIntegrityError(format!(
-                    "Task {} is Retry with runs={} but status_reason is missing",
-                    id, runs
-                ))),
-            },
-            (_, None) => Ok(None),
+        x if x == (TaskStatus::Abandoned as i8) => match reason {
+            None => Err(DbError::DataIntegrityError(format!(
+                "Task {} is Abandoned but status_reason is missing",
+                id
+            ))),
+            Some(reason) => Ok(Some(TaskResult::Abandoned(reason))),
+        },
+
+        x if x == (TaskStatus::Deferred as i8) => match (reason, only_after) {
+            (Some(reason), Some(retry_at)) => Ok(Some(TaskResult::Deferred { retry_at, reason })),
+            _ => Err(DbError::DataIntegrityError(format!(
+                "Task {} is Deferred without reason or eligibility",
+                id
+            ))),
         },
 
         x if x == (TaskStatus::Done as i8) => Ok(Some(TaskResult::Done(reason))),
@@ -86,12 +97,16 @@ pub(super) fn status_to_result(
             Some(reason) => Ok(Some(TaskResult::Failed(reason))),
         },
 
-        x if x == (TaskStatus::Abandoned as i8) => match reason {
-            None => Err(DbError::DataIntegrityError(format!(
-                "Task {} is Abandoned but status_reason is missing",
-                id
-            ))),
-            Some(reason) => Ok(Some(TaskResult::Abandoned(reason))),
+        x if x == (TaskStatus::Runnable as i8) => match (runs, only_after) {
+            (0, _) => Ok(None),
+            (runs, Some(only_after)) => match reason {
+                Some(reason) => Ok(Some(TaskResult::Retry(only_after, reason))),
+                None => Err(DbError::DataIntegrityError(format!(
+                    "Task {} is Retry with runs={} but status_reason is missing",
+                    id, runs
+                ))),
+            },
+            (_, None) => Ok(None),
         },
 
         x => Err(DbError::DataIntegrityError(format!("Task {} code {} is unknown", id, x))),
@@ -126,6 +141,19 @@ mod tests {
             (TaskStatus::Abandoned, Some("foo"), None),
             result_to_status(&TaskResult::Abandoned("foo".to_owned()))
         );
+    }
+
+    #[test]
+    fn test_deferral_status_round_trip_without_attempts() {
+        let now = datetime!(2026-12-01 12:00 UTC);
+        let result = TaskResult::Deferred { retry_at: now, reason: "busy".to_owned() };
+        assert_eq!((TaskStatus::Deferred, Some("busy"), Some(now)), result_to_status(&result));
+        assert_eq!(
+            Some(result),
+            status_to_result(Uuid::new_v4(), 5, Some("busy".to_owned()), 0, Some(now)).unwrap()
+        );
+        assert!(status_to_result(Uuid::new_v4(), 5, None, 0, Some(now)).is_err());
+        assert!(status_to_result(Uuid::new_v4(), 5, Some("busy".to_owned()), 0, None).is_err());
     }
 
     #[test]

@@ -619,7 +619,7 @@ async fn test_task_integer_domains(ex: &mut Executor) {
     }
 
     for (status_code, accepted) in
-        [(0, false), (1, true), (2, true), (3, true), (4, true), (5, false)]
+        [(0, false), (1, true), (2, true), (3, true), (4, true), (5, true), (6, false)]
     {
         assert_eq!(accepted, insert_task(ex, 0, status_code).await, "status_code={status_code}");
     }
@@ -841,6 +841,142 @@ async fn test_result_write_failure_retains_claim(ex: &mut Executor) {
     );
 }
 
+async fn test_deferral_preserves_attempts_and_history(ex: &mut Executor) {
+    let mut now = datetime!(2026-12-01 14:00 UTC);
+    let runtime = Duration::from_secs(300);
+    let id = put_new_mock_task(ex, 1, now, None).await;
+    for runs in 0..2 {
+        let task = set_task_running(
+            ex,
+            RunnableTask::new(id, Ok(MockTask { i: 1 }), runs),
+            runtime,
+            now,
+            3,
+        )
+        .await
+        .unwrap();
+        let retry = TaskResult::Retry(now + Duration::from_secs(1), "real failure".to_owned());
+        assert!(set_task_result(ex, id, task.claim_id, &retry, now).await.unwrap());
+        now += Duration::from_secs(1);
+    }
+    let history = execution_history(ex, id).await;
+    let mut previous_claim = Uuid::nil();
+    for _ in 0..10 {
+        let mut candidates = get_runnable_tasks::<MockTask>(ex, 1, runtime, now).await.unwrap();
+        assert_eq!(2, candidates[0].runs);
+        let task = set_task_running(ex, candidates.pop().unwrap(), runtime, now, 3).await.unwrap();
+        assert_eq!(3, task.runs);
+        let retry_at = now + Duration::from_secs(60);
+        let deferred = TaskResult::Deferred { retry_at, reason: "server busy".to_owned() };
+        assert!(!set_task_result(ex, id, previous_claim, &deferred, now).await.unwrap());
+        assert!(get_runnable_tasks::<MockTask>(ex, 1, runtime, now).await.unwrap().is_empty());
+        assert!(set_task_result(ex, id, task.claim_id, &deferred, now).await.unwrap());
+        assert!(!set_task_result(ex, id, task.claim_id, &deferred, now).await.unwrap());
+        assert_eq!(Some(deferred), get_result(ex, id).await.unwrap());
+        assert_eq!(history, execution_history(ex, id).await);
+        assert!(
+            get_runnable_tasks::<MockTask>(ex, 1, runtime, retry_at - Duration::from_micros(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        now = retry_at;
+        previous_claim = task.claim_id;
+    }
+    let task =
+        set_task_running(ex, RunnableTask::new(id, Ok(MockTask { i: 1 }), 2), runtime, now, 3)
+            .await
+            .unwrap();
+    assert_eq!(3, task.runs);
+    assert!(set_task_result(ex, id, task.claim_id, &TaskResult::Done(None), now).await.unwrap());
+    assert_eq!(Some(TaskResult::Done(None)), get_result(ex, id).await.unwrap());
+}
+
+async fn test_deferral_final_counter_value(ex: &mut Executor) {
+    let now = datetime!(2026-12-01 14:00 UTC);
+    let runtime = Duration::from_secs(300);
+    let id = put_new_mock_task(ex, 1, now, None).await;
+    seed_runs(ex, id, 254).await;
+    let first =
+        set_task_running(ex, RunnableTask::new(id, Ok(MockTask { i: 1 }), 254), runtime, now, 255)
+            .await
+            .unwrap();
+    assert_eq!(255, first.runs);
+    let deferred =
+        TaskResult::Deferred { retry_at: now + Duration::from_secs(1), reason: "busy".to_owned() };
+    assert!(set_task_result(ex, id, first.claim_id, &deferred, now).await.unwrap());
+    let mut tasks =
+        get_runnable_tasks::<MockTask>(ex, 1, runtime, now + Duration::from_secs(1)).await.unwrap();
+    assert_eq!(254, tasks[0].runs);
+    let final_attempt =
+        set_task_running(ex, tasks.pop().unwrap(), runtime, now + Duration::from_secs(1), 255)
+            .await
+            .unwrap();
+    assert_eq!(255, final_attempt.runs);
+    assert!(
+        set_task_result(
+            ex,
+            id,
+            final_attempt.claim_id,
+            &TaskResult::Done(None),
+            now + Duration::from_secs(1)
+        )
+        .await
+        .unwrap()
+    );
+}
+
+async fn test_deferral_persistence_failure_consumes_attempt(ex: &mut Executor) {
+    let now = datetime!(2026-12-01 15:00 UTC);
+    let runtime = Duration::from_secs(300);
+    let id = put_new_mock_task(ex, 1, now, None).await;
+    let task =
+        set_task_running(ex, RunnableTask::new(id, Ok(MockTask { i: 1 }), 0), runtime, now, 1)
+            .await
+            .unwrap();
+    match ex {
+        Executor::Postgres(ex) => {
+            sqlx::query("ALTER TABLE tasks ADD CONSTRAINT reject_refund CHECK (runs >= 1)")
+                .execute(ex)
+                .await
+                .unwrap();
+        }
+        Executor::Sqlite(ex) => {
+            sqlx::query("CREATE TEMP TRIGGER reject_refund BEFORE UPDATE ON tasks WHEN NEW.runs < OLD.runs BEGIN SELECT RAISE(ABORT, 'simulated deferral persistence failure'); END").execute(ex).await.unwrap();
+        }
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    }
+    let deferred = TaskResult::Deferred {
+        retry_at: now + Duration::from_secs(60),
+        reason: "server busy".to_owned(),
+    };
+    assert!(set_task_result(ex, id, task.claim_id, &deferred, now).await.is_err());
+    assert!(get_result(ex, id).await.unwrap().is_none());
+    assert!(
+        get_runnable_tasks::<MockTask>(ex, 1, runtime, now + Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut tasks = get_runnable_tasks::<MockTask>(ex, 1, runtime, now + runtime).await.unwrap();
+    assert_eq!(1, tasks[0].runs);
+    let exhausted =
+        set_task_running(ex, tasks.pop().unwrap(), runtime, now + runtime, 1).await.unwrap();
+    assert_eq!(1, exhausted.runs);
+    assert!(
+        set_task_result(
+            ex,
+            id,
+            exhausted.claim_id,
+            &TaskResult::Abandoned("exhausted".to_owned()),
+            now + runtime
+        )
+        .await
+        .unwrap()
+    );
+}
+
 macro_rules! generate_db_tests [
     ( $setup:expr $(, #[$extra:meta] )? ) => {
         iii_iv_core::db::testutils::generate_tests!(
@@ -848,6 +984,9 @@ macro_rules! generate_db_tests [
             $setup,
             $crate::db::tests,
             test_claim_ownership_and_retry_eligibility,
+            test_deferral_preserves_attempts_and_history,
+            test_deferral_final_counter_value,
+            test_deferral_persistence_failure_consumes_attempt,
             test_result_write_failure_retains_claim,
             test_cleanup_all_statuses,
             test_cleanup_deserialization_failure,

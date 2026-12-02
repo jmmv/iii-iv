@@ -42,22 +42,41 @@ use uuid::Uuid;
 #[derive(Debug)]
 #[cfg_attr(any(test, feature = "testutils"), derive(Clone, Eq, PartialEq))]
 pub enum TaskResult {
+    /// The task exhausted its execution budget or could not be deserialized.
+    Abandoned(String),
+
+    /// No substantive work started; eligibility is delayed without spending an attempt.
+    Deferred {
+        /// Earliest requested eligibility time.
+        retry_at: OffsetDateTime,
+        /// Explanation of the unavailable admission capacity.
+        reason: String,
+    },
+
     /// The task successfully completed execution.
     Done(Option<String>),
 
-    /// The task finished processing but it failed with the given reason.
+    /// The task finished processing but failed permanently.
     Failed(String),
 
-    /// The task asked to be retried at the specified time.
+    /// The task attempted work and asked to retry at the specified time.
     Retry(OffsetDateTime, String),
-
-    /// The task failed to run after a configurable amount of max runs, so it is now abandoned
-    /// (quarantined).  The associated string contains details on the reason for abandonment.
-    Abandoned(String),
 }
 
 /// Error type returned by the closure used to run tasks.
 pub enum ExecError {
+    /// Admission was unavailable before substantive work started.
+    ///
+    /// A successfully recorded deferral refunds this claim's attempt.  Crashes and failed
+    /// result writes retain the attempt.  Nonfuture timestamps use the worker's default
+    /// retry delay, with a minimum of one second.  Eligibility does not reserve capacity.
+    Deferred {
+        /// Earliest requested eligibility time.
+        retry_at: OffsetDateTime,
+        /// Explanation of the unavailable admission capacity.
+        reason: String,
+    },
+
     /// Indicates that the task has failed in a controlled manner.
     Failed(String),
 

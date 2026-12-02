@@ -442,6 +442,20 @@ pub async fn get_runnable_tasks<T>(
 where
     T: DeserializeOwned + Send + Sync,
 {
+    get_runnable_tasks_excluding(ex, limit, max_runtime, now, &[]).await
+}
+
+/// Excludes this processing cycle's deferrals before applying the batch limit.
+pub(crate) async fn get_runnable_tasks_excluding<T>(
+    ex: &mut Executor,
+    limit: u16,
+    max_runtime: Duration,
+    now: OffsetDateTime,
+    excluded: &[Uuid],
+) -> DbResult<Vec<RunnableTask<T>>>
+where
+    T: DeserializeOwned + Send + Sync,
+{
     let mut tasks = vec![];
 
     /// Creates a `RunnableTask` from the given raw fields from the database.
@@ -467,9 +481,10 @@ where
                 SELECT id, json, runs
                 FROM tasks
                 WHERE
-                    status_code = $1
+                    status_code IN ($1, 5)
                     AND (claim_id IS NULL OR claimed_at + $2 <= $3)
                     AND (only_after IS NULL OR $3 >= only_after)
+                    AND NOT (id = ANY($5))
                 ORDER BY updated ASC
                 LIMIT $4
             ";
@@ -478,6 +493,7 @@ where
                 .bind(max_runtime)
                 .bind(now)
                 .bind(i32::from(limit))
+                .bind(excluded)
                 .fetch(ex);
 
             while let Some(row) = rows.try_next().await.map_err(postgres::map_sqlx_error)? {
@@ -492,13 +508,21 @@ where
         Executor::Sqlite(ex) => {
             let (expired_sec, expired_nsec) = sqlite::unpack_timestamp(now - max_runtime);
             let (now_sec, now_nsec) = sqlite::unpack_timestamp(now);
+            let excluded = serde_json::json!(
+                excluded
+                    .iter()
+                    .map(|id| id.simple().to_string().to_uppercase())
+                    .collect::<Vec<_>>()
+            )
+            .to_string();
             let query_str = "
                 SELECT id, json, runs FROM tasks
-                WHERE status_code = ?
+                WHERE status_code IN (?, 5)
                     AND (claim_id IS NULL OR claimed_at_sec < ?
                         OR (claimed_at_sec = ? AND claimed_at_nsec <= ?))
                     AND (only_after_sec IS NULL OR only_after_sec < ?
                         OR (only_after_sec = ? AND only_after_nsec <= ?))
+                    AND hex(id) NOT IN (SELECT value FROM json_each(?))
                 ORDER BY updated_sec ASC, updated_nsec ASC
                 LIMIT ?
             ";
@@ -510,6 +534,7 @@ where
                 .bind(now_sec)
                 .bind(now_sec)
                 .bind(now_nsec)
+                .bind(excluded)
                 .bind(i32::from(limit))
                 .fetch(ex);
 
@@ -558,7 +583,7 @@ where
                     claim_id = $6, claimed_at = $2, status_reason = NULL, only_after = NULL
                 WHERE
                     id = $4
-                    AND status_code = $1
+                    AND status_code IN ($1, 5)
                     AND runs = $7
                     AND (claim_id IS NULL OR claimed_at + $5 <= $2)
                     AND (only_after IS NULL OR only_after <= $2)
@@ -589,7 +614,7 @@ where
                     status_reason = NULL, only_after_sec = NULL, only_after_nsec = NULL
                 WHERE
                     id = ?
-                    AND status_code = ?
+                    AND status_code IN (?, 5)
                     AND runs = ?
                     AND (claim_id IS NULL OR claimed_at_sec < ?
                         OR (claimed_at_sec = ? AND claimed_at_nsec <= ?))
@@ -647,6 +672,7 @@ pub(crate) async fn set_task_result(
     result: &TaskResult,
     updated: OffsetDateTime,
 ) -> DbResult<bool> {
+    let deferred = matches!(result, TaskResult::Deferred { .. });
     let (status, reason, only_after) = result_to_status(result);
 
     let rows_affected = match ex {
@@ -655,10 +681,13 @@ pub(crate) async fn set_task_result(
             let query_str = "
                 UPDATE tasks
                 SET status_code = $1, status_reason = $2, updated = $3, only_after = $4,
-                    last_execution_started = claimed_at, last_execution_finished = $3,
-                    last_execution_code = $1, last_execution_reason = $2,
+                    runs = runs - CASE WHEN $7 THEN 1 ELSE 0 END,
+                    last_execution_started = CASE WHEN $7 THEN last_execution_started ELSE claimed_at END,
+                    last_execution_finished = CASE WHEN $7 THEN last_execution_finished ELSE $3 END,
+                    last_execution_code = CASE WHEN $7 THEN last_execution_code ELSE $1 END,
+                    last_execution_reason = CASE WHEN $7 THEN last_execution_reason ELSE $2 END,
                     claim_id = NULL, claimed_at = NULL
-                WHERE id = $5 AND claim_id = $6
+                WHERE id = $5 AND claim_id = $6 AND (NOT $7 OR runs > 0)
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(status as i16)
@@ -667,6 +696,7 @@ pub(crate) async fn set_task_result(
                 .bind(only_after)
                 .bind(id)
                 .bind(claim_id)
+                .bind(deferred)
                 .execute(ex)
                 .await
                 .map_err(postgres::map_sqlx_error)?
@@ -679,30 +709,28 @@ pub(crate) async fn set_task_result(
             let only_after = only_after.map(sqlite::unpack_timestamp);
 
             let query_str = "
-                UPDATE tasks
-                SET
-                    status_code = ?, status_reason = ?, updated_sec = ?, updated_nsec = ?,
-                    only_after_sec = ?, only_after_nsec = ?,
-                    last_execution_started_sec = claimed_at_sec,
-                    last_execution_started_nsec = claimed_at_nsec,
-                    last_execution_finished_sec = ?, last_execution_finished_nsec = ?,
-                    last_execution_code = ?, last_execution_reason = ?,
+                UPDATE tasks SET
+                    status_code = ?1, status_reason = ?2, updated_sec = ?3, updated_nsec = ?4,
+                    only_after_sec = ?5, only_after_nsec = ?6, runs = runs - ?9,
+                    last_execution_started_sec = CASE WHEN ?9 THEN last_execution_started_sec ELSE claimed_at_sec END,
+                    last_execution_started_nsec = CASE WHEN ?9 THEN last_execution_started_nsec ELSE claimed_at_nsec END,
+                    last_execution_finished_sec = CASE WHEN ?9 THEN last_execution_finished_sec ELSE ?3 END,
+                    last_execution_finished_nsec = CASE WHEN ?9 THEN last_execution_finished_nsec ELSE ?4 END,
+                    last_execution_code = CASE WHEN ?9 THEN last_execution_code ELSE ?1 END,
+                    last_execution_reason = CASE WHEN ?9 THEN last_execution_reason ELSE ?2 END,
                     claim_id = NULL, claimed_at_sec = NULL, claimed_at_nsec = NULL
-                WHERE id = ? AND claim_id = ?
+                WHERE id = ?7 AND claim_id = ?8 AND (?9 = 0 OR runs > 0)
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(status as i8)
                 .bind(reason)
                 .bind(updated_sec)
                 .bind(updated_nsec)
-                .bind(only_after.map(|(sec, _nsec)| sec))
-                .bind(only_after.map(|(_sec, nsec)| nsec))
-                .bind(updated_sec)
-                .bind(updated_nsec)
-                .bind(status as i8)
-                .bind(reason)
+                .bind(only_after.map(|(sec, _)| sec))
+                .bind(only_after.map(|(_, nsec)| nsec))
                 .bind(id)
                 .bind(claim_id)
+                .bind(deferred)
                 .execute(ex)
                 .await
                 .map_err(sqlite::map_sqlx_error)?
