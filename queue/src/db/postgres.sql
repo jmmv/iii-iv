@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS tasks (
     last_execution_reason TEXT,
 
     CONSTRAINT tasks_runs_range CHECK (runs BETWEEN 0 AND 255),
-    CONSTRAINT tasks_status_code_valid CHECK (status_code IN (1, 2, 3, 4))
+    CONSTRAINT tasks_status_code_valid CHECK (status_code IN (1, 2, 3, 4, 5))
 );
 
 CREATE INDEX IF NOT EXISTS tasks_by_runnable_state
