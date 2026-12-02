@@ -126,17 +126,25 @@ where
     T: Send + Sync,
 {
     let id = task.id;
+    let exhausted = task.runs >= max_runs;
 
     // This protects against running the same task concurrently more than once if we think it is
     // still running.
-    let task =
-        match db::set_task_running(&mut db.ex().await?, task, max_runtime, clock.now_utc()).await {
-            Ok(task) => task,
-            Err(DbError::NotFound) => return Ok(Some(TaskResult::Done(None))),
-            Err(e) => return Err(e.into()),
-        };
+    let task = match db::set_task_running(
+        &mut db.ex().await?,
+        task,
+        max_runtime,
+        clock.now_utc(),
+        max_runs,
+    )
+    .await
+    {
+        Ok(task) => task,
+        Err(DbError::NotFound) => return Ok(Some(TaskResult::Done(None))),
+        Err(e) => return Err(e.into()),
+    };
 
-    let result = if task.runs >= max_runs {
+    let result = if exhausted {
         TaskResult::Abandoned(format!(
             "Attempted to run {} times, but max_runs is {}",
             task.runs, max_runs
