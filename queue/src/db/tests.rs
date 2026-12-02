@@ -129,7 +129,7 @@ async fn put_active_task(
 
     let id = put_new_task(ex, &task, created, None).await.unwrap();
 
-    set_task_running(ex, RunnableTask::new(id, Ok(task), runs - 1), max_runtime, updated)
+    set_task_running(ex, RunnableTask::new(id, Ok(task), runs - 1), max_runtime, updated, u8::MAX)
         .await
         .unwrap();
     if let Some(result) = result {
@@ -322,6 +322,7 @@ async fn test_set_task_running_fails_if_already_running(ex: &mut Executor) {
         RunnableTask::new(id, Ok(MockTask { i: 0 }), 0),
         max_runtime,
         now + max_runtime,
+        u8::MAX,
     )
     .await
     {
@@ -335,6 +336,7 @@ async fn test_set_task_running_fails_if_already_running(ex: &mut Executor) {
         RunnableTask::new(id, Ok(MockTask { i: 0 }), 0),
         max_runtime,
         now + max_runtime + Duration::from_millis(1),
+        u8::MAX,
     )
     .await
     .unwrap();
@@ -357,6 +359,7 @@ async fn test_set_task_running_fails_if_already_completed(ex: &mut Executor) {
             RunnableTask::new(id, Ok(MockTask { i: 0 }), 0),
             max_runtime,
             now + max_runtime * 2,
+            u8::MAX,
         )
         .await
         {
@@ -377,6 +380,7 @@ async fn test_set_task_running_retry_count_range(ex: &mut Executor) {
             RunnableTask::new(id, Ok(MockTask { i: u32::from(runs) }), runs - 1),
             max_runtime,
             now,
+            u8::MAX,
         )
         .await
         .unwrap();
@@ -398,14 +402,20 @@ async fn test_set_task_running_retry_count_range(ex: &mut Executor) {
     }
 }
 
-async fn test_set_task_running_rejects_exhausted_counter(ex: &mut Executor) {
+async fn test_set_task_running_claims_exhausted_counter(ex: &mut Executor) {
     let max_runtime = Duration::from_secs(60);
     let now = datetime!(2026-11-01 07:20 UTC);
     let id = put_new_mock_task(ex, 0, now, None).await;
 
-    set_task_running(ex, RunnableTask::new(id, Ok(MockTask { i: 0 }), 254), max_runtime, now)
-        .await
-        .unwrap();
+    set_task_running(
+        ex,
+        RunnableTask::new(id, Ok(MockTask { i: 0 }), 254),
+        max_runtime,
+        now,
+        u8::MAX,
+    )
+    .await
+    .unwrap();
 
     let lost_at = now + max_runtime + Duration::from_millis(1);
     let mut runnable = get_runnable_tasks::<MockTask>(ex, 10, max_runtime, lost_at).await.unwrap();
@@ -413,10 +423,7 @@ async fn test_set_task_running_rejects_exhausted_counter(ex: &mut Executor) {
     assert!(runnable.is_empty());
     assert_eq!(255, task.runs);
 
-    assert!(matches!(
-        set_task_running(ex, task, max_runtime, lost_at).await,
-        Err(DbError::DataIntegrityError(_))
-    ));
+    assert_eq!(255, set_task_running(ex, task, max_runtime, lost_at, u8::MAX).await.unwrap().runs);
 
     let tasks = get_runnable_tasks::<MockTask>(
         ex,
@@ -443,7 +450,7 @@ async fn test_get_runnable_propagates_de_error(ex: &mut Executor) {
     assert!(runnable.is_empty(), "Must have found exactly one task");
 
     assert_eq!(id, task.id);
-    let task = task.try_run().unwrap(); // Needed to access the underlying JSON result.
+    let task = task.try_run(u8::MAX); // Needed to access the underlying JSON result.
     let error = task.json_task.unwrap_err();
     assert!(format!("{}", error).contains("Custom de error"));
 }
@@ -577,6 +584,7 @@ async fn test_retry_timestamp_pre_epoch_round_trip(ex: &mut Executor) {
         RunnableTask::new(id, Ok(MockTask { i: 1 }), 0),
         Duration::from_secs(60),
         datetime!(1970-01-01 00:00 UTC),
+        u8::MAX,
     )
     .await
     .unwrap();
@@ -620,8 +628,14 @@ async fn test_cleanup_all_statuses(ex: &mut Executor) {
     }
     assert_eq!(vec![(keep, MockTask { i: 99 })], get_tasks::<MockTask>(ex).await.unwrap());
     assert!(matches!(
-        set_task_running(ex, RunnableTask::new(ids[0], Ok(MockTask { i: 1 }), 0), max_runtime, now)
-            .await,
+        set_task_running(
+            ex,
+            RunnableTask::new(ids[0], Ok(MockTask { i: 1 }), 0),
+            max_runtime,
+            now,
+            u8::MAX
+        )
+        .await,
         Err(DbError::NotFound)
     ));
 }
@@ -648,7 +662,7 @@ macro_rules! generate_db_tests [
             test_set_task_running_fails_if_already_running,
             test_set_task_running_fails_if_already_completed,
             test_set_task_running_retry_count_range,
-            test_set_task_running_rejects_exhausted_counter,
+            test_set_task_running_claims_exhausted_counter,
             test_task_integer_domains,
             test_retry_timestamp_pre_epoch_round_trip,
             test_get_runnable_propagates_de_error,

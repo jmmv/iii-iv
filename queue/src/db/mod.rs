@@ -566,11 +566,12 @@ pub(crate) async fn set_task_running<T>(
     task: RunnableTask<T>,
     max_runtime: Duration,
     updated: OffsetDateTime,
+    max_runs: u8,
 ) -> DbResult<RunningTask<T>>
 where
     T: Send + Sync,
 {
-    let task = task.try_run()?;
+    let task = task.try_run(max_runs);
 
     let rows_affected = match ex {
         #[cfg(feature = "postgres")]

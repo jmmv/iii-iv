@@ -293,6 +293,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_max_runs_zero_and_one() {
+        for max_runs in [0, 1] {
+            let mut context =
+                TestContext::setup_one_connected(WorkerOptions { max_runs, ..Default::default() })
+                    .await;
+            let id = context
+                .client
+                .enqueue(&mut context.ex().await, &MockTask { id: 123, ..Default::default() })
+                .await
+                .unwrap();
+            let result = context
+                .client
+                .wait(context.db.clone(), id, Duration::from_millis(1))
+                .await
+                .unwrap();
+            if max_runs == 0 {
+                assert!(matches!(result, TaskResult::Abandoned(_)));
+                assert!(context.state.lock().await.is_empty());
+            } else {
+                assert_eq!(TaskResult::Done(None), result);
+                assert_eq!(1, context.state.lock().await.get(&123).unwrap().runs);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_retry_on_crash_always_fails() {
         let mut context = TestContext::setup_one_connected(WorkerOptions {
             max_runtime: Duration::from_millis(1),
@@ -301,14 +327,14 @@ mod tests {
         })
         .await;
 
-        let task = MockTask { id: 123, crash: 4, ..Default::default() };
+        let task = MockTask { id: 123, crash: 5, ..Default::default() };
         let id = context.client.enqueue(&mut context.ex().await, &task).await.unwrap();
         let result =
             context.client.wait(context.db.clone(), id, Duration::from_millis(1)).await.unwrap();
 
         let state = context.state.lock().await;
         assert_eq!(1, state.len());
-        assert_eq!(4, state.get(&123).unwrap().runs);
+        assert_eq!(5, state.get(&123).unwrap().runs);
         match result {
             TaskResult::Abandoned(_) => (),
             _ => panic!("Unexpected result {:?}", result),
@@ -332,13 +358,16 @@ mod tests {
             RunnableTask::new(id, Ok(task), 254),
             max_runtime,
             started,
+            u8::MAX,
         )
         .await
         .unwrap();
 
         context.clock.advance(max_runtime + Duration::from_millis(1));
         context.notify_workers(1).await;
-        context.clock.sleep(Duration::from_millis(10)).await;
+        let result =
+            context.client.wait(context.db.clone(), id, Duration::from_millis(1)).await.unwrap();
+        assert!(matches!(result, TaskResult::Abandoned(_)));
 
         assert!(context.state.lock().await.is_empty());
         let tasks = crate::db::get_runnable_tasks::<MockTask>(
@@ -349,9 +378,11 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(1, tasks.len());
-        assert_eq!(id, tasks[0].id);
-        assert_eq!(u8::MAX, tasks[0].runs);
+        assert!(tasks.is_empty());
+        assert!(matches!(
+            context.client.poll(&mut context.ex().await, id).await.unwrap(),
+            Some(TaskResult::Abandoned(_))
+        ));
     }
 
     #[tokio::test]
@@ -618,7 +649,7 @@ mod tests {
         let delay = Duration::from_secs(60);
         let task = MockTask {
             id: 123,
-            defer: Some((u16::from(opts.max_runs - 1), delay)),
+            defer: Some((u16::from(opts.max_runs), delay)),
             ..Default::default()
         };
         let id = context.client.enqueue(&mut context.ex().await, &task).await.unwrap();
@@ -636,7 +667,7 @@ mod tests {
         let state = context.state.lock().await;
         assert_eq!(1, state.len());
         let state = state.get(&123).unwrap();
-        assert_eq!(4, state.deferred);
+        assert_eq!(5, state.deferred);
         assert!(!state.done);
     }
 

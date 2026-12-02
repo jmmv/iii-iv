@@ -158,12 +158,11 @@ impl<T: Send + Sync> RunnableTask<T> {
     /// Transitions the task into the running state.
     ///
     /// This must be called only after the task has been marked as running in the database,
-    /// and the `runs` counter in the database must be updated to account for this new run.
-    pub(crate) fn try_run(self) -> Result<RunningTask<T>, DbError> {
-        let runs = self.runs.checked_add(1).ok_or_else(|| {
-            DbError::DataIntegrityError("Task attempt counter is exhausted".to_owned())
-        })?;
-        Ok(RunningTask { id: self.id, json_task: self.json_task, runs })
+    /// and the `runs` counter in the database must match the returned handle.  Exhausted tasks
+    /// are claimed without charging another attempt so the worker can abandon them.
+    pub(crate) fn try_run(self, max_runs: u8) -> RunningTask<T> {
+        let runs = if self.runs < max_runs { self.runs + 1 } else { self.runs };
+        RunningTask { id: self.id, json_task: self.json_task, runs }
     }
 
     /// Extracts the deserialized task in order to inspect it.
@@ -209,7 +208,7 @@ mod tests {
             let lhs = RunnableTask::new(id, serde_json::from_str::<u32>(task), 0);
             let rhs = RunnableTask::new(id, serde_json::from_str::<u32>(task), 0);
             assert_eq!(lhs, rhs);
-            assert_eq!(lhs.try_run().unwrap(), rhs.try_run().unwrap());
+            assert_eq!(lhs.try_run(u8::MAX), rhs.try_run(u8::MAX));
         }
         for (lhs_task, rhs_task, rhs_id, rhs_runs) in [
             ("1", "2", id, 0),
@@ -221,16 +220,16 @@ mod tests {
             let lhs = RunnableTask::new(id, serde_json::from_str::<u32>(lhs_task), 0);
             let rhs = RunnableTask::new(rhs_id, serde_json::from_str::<u32>(rhs_task), rhs_runs);
             assert_ne!(lhs, rhs);
-            assert_ne!(lhs.try_run().unwrap(), rhs.try_run().unwrap());
+            assert_ne!(lhs.try_run(u8::MAX), rhs.try_run(u8::MAX));
         }
     }
 
     #[test]
     fn test_try_run_checks_attempt_counter() {
         let task = RunnableTask::new(Uuid::new_v4(), Ok(1), 254);
-        assert_eq!(255, task.try_run().unwrap().runs);
+        assert_eq!(255, task.try_run(u8::MAX).runs);
 
         let task = RunnableTask::new(Uuid::new_v4(), Ok(1), 255);
-        assert!(matches!(task.try_run(), Err(DbError::DataIntegrityError(_))));
+        assert_eq!(255, task.try_run(u8::MAX).runs);
     }
 }
