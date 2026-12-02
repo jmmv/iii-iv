@@ -35,23 +35,6 @@ mod status;
 #[cfg(test)]
 mod tests;
 
-/// Converts an unpacked `OffsetDateTime` expressed as `sec`/`nsec` into milliseconds.
-///
-/// This ensures that the given quantities do not require sub-millisecond precision because
-/// our queries do not support that.
-///
-/// The `field` name is only used for error-logging purposes.
-#[cfg(any(feature = "sqlite", test))]
-fn as_msec(field: &str, sec: i64, nsec: i64) -> DbResult<i64> {
-    if nsec % 1000000 != 0 {
-        return Err(DbError::BackendError(format!(
-            "Cannot handle sub-millisecond precision in '{}': sec={}, nsec={}",
-            field, sec, nsec
-        )));
-    }
-    Ok(sec * 1000 + nsec / 1000000)
-}
-
 /// Validates that an `UPDATE` statement for a task `id` only touched 1 row.
 fn ensure_one_update(id: Uuid, affected: u64) -> DbResult<()> {
     match affected {
@@ -485,7 +468,7 @@ where
                 FROM tasks
                 WHERE
                     status_code = $1
-                    AND (runs = 0 OR updated + $2 < $3)
+                    AND (claim_id IS NULL OR claimed_at + $2 <= $3)
                     AND (only_after IS NULL OR $3 >= only_after)
                 ORDER BY updated ASC
                 LIMIT $4
@@ -507,34 +490,26 @@ where
 
         #[cfg(any(feature = "sqlite", test))]
         Executor::Sqlite(ex) => {
-            let max_runtime_msec = {
-                let (max_runtime_sec, max_runtime_nsec) = sqlite::unpack_duration(max_runtime);
-                as_msec("max_runtime", max_runtime_sec, max_runtime_nsec)?
-            };
-
-            let now_msec = {
-                let (now_sec, now_nsec) = sqlite::unpack_timestamp(now);
-                as_msec("now", now_sec, now_nsec)?
-            };
-
+            let (expired_sec, expired_nsec) = sqlite::unpack_timestamp(now - max_runtime);
+            let (now_sec, now_nsec) = sqlite::unpack_timestamp(now);
             let query_str = "
-                SELECT
-                    id, json, runs,
-                    updated_sec * 1000 + updated_nsec / 1000000 AS updated_msec,
-                    only_after_sec * 1000 + only_after_nsec / 1000000 AS only_after_msec
-                FROM tasks
-                WHERE
-                    status_code = ?
-                    AND (runs = 0 OR updated_msec + ? < ?)
-                    AND (only_after_sec IS NULL OR ? >= only_after_msec)
+                SELECT id, json, runs FROM tasks
+                WHERE status_code = ?
+                    AND (claim_id IS NULL OR claimed_at_sec < ?
+                        OR (claimed_at_sec = ? AND claimed_at_nsec <= ?))
+                    AND (only_after_sec IS NULL OR only_after_sec < ?
+                        OR (only_after_sec = ? AND only_after_nsec <= ?))
                 ORDER BY updated_sec ASC, updated_nsec ASC
                 LIMIT ?
             ";
             let mut rows = sqlx::query(AssertSqlSafe(query_str))
                 .bind(TaskStatus::Runnable as i8)
-                .bind(max_runtime_msec)
-                .bind(now_msec)
-                .bind(now_msec)
+                .bind(expired_sec)
+                .bind(expired_sec)
+                .bind(expired_nsec)
+                .bind(now_sec)
+                .bind(now_sec)
+                .bind(now_nsec)
                 .bind(i32::from(limit))
                 .fetch(ex);
 
@@ -555,8 +530,8 @@ where
 
 /// Marks the already-stored `task` as running and returns a handle to run the task.
 ///
-/// The task's `updated` timestamp must represent the current time, as this will be later
-/// used to identify lost tasks.
+/// Claim time determines expiry independently of eligibility and execution history.
+/// `AlreadyExists` means that a competing worker or a scheduling update invalidated the candidate.
 ///
 /// Note that the task must be considered runnable, either by being new or by having
 /// exceeded its `max_runtime`.  This is to prevent executing the same task more than once
@@ -571,6 +546,7 @@ pub(crate) async fn set_task_running<T>(
 where
     T: Send + Sync,
 {
+    let expected_runs = task.runs;
     let task = task.try_run(max_runs);
 
     let rows_affected = match ex {
@@ -578,11 +554,14 @@ where
         Executor::Postgres(ex) => {
             let query_str = "
                 UPDATE tasks
-                SET status_code = $1, updated = $2, runs = $3
+                SET status_code = $1, updated = $2, runs = $3,
+                    claim_id = $6, claimed_at = $2, status_reason = NULL, only_after = NULL
                 WHERE
                     id = $4
                     AND status_code = $1
-                    AND (runs = 0 OR updated + $5 < $2)
+                    AND runs = $7
+                    AND (claim_id IS NULL OR claimed_at + $5 <= $2)
+                    AND (only_after IS NULL OR only_after <= $2)
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(TaskStatus::Runnable as i16)
@@ -590,6 +569,8 @@ where
                 .bind(i16::from(task.runs))
                 .bind(task.id)
                 .bind(max_runtime)
+                .bind(task.claim_id)
+                .bind(i16::from(expected_runs))
                 .execute(ex)
                 .await
                 .map_err(postgres::map_sqlx_error)?
@@ -598,34 +579,40 @@ where
 
         #[cfg(any(feature = "sqlite", test))]
         Executor::Sqlite(ex) => {
-            let max_runtime_msec = {
-                let (max_runtime_sec, max_runtime_nsec) = sqlite::unpack_duration(max_runtime);
-                as_msec("max_runtime", max_runtime_sec, max_runtime_nsec)?
-            };
-
+            let (expired_sec, expired_nsec) = sqlite::unpack_timestamp(updated - max_runtime);
             let (updated_sec, updated_nsec) = sqlite::unpack_timestamp(updated);
-            let updated_msec = as_msec("updated", updated_sec, updated_nsec)?;
 
             let query_str = "
                 UPDATE tasks
-                SET status_code = ?, updated_sec = ?, updated_nsec = ?, runs = ?
+                SET status_code = ?, updated_sec = ?, updated_nsec = ?, runs = ?,
+                    claim_id = ?, claimed_at_sec = ?, claimed_at_nsec = ?,
+                    status_reason = NULL, only_after_sec = NULL, only_after_nsec = NULL
                 WHERE
                     id = ?
                     AND status_code = ?
-                    AND (
-                        runs = 0
-                        OR (updated_sec * 1000 + updated_nsec / 1000000) + ? < ?
-                    )
+                    AND runs = ?
+                    AND (claim_id IS NULL OR claimed_at_sec < ?
+                        OR (claimed_at_sec = ? AND claimed_at_nsec <= ?))
+                    AND (only_after_sec IS NULL
+                        OR only_after_sec < ? OR (only_after_sec = ? AND only_after_nsec <= ?))
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(TaskStatus::Runnable as i8)
                 .bind(updated_sec)
                 .bind(updated_nsec)
                 .bind(i16::from(task.runs))
+                .bind(task.claim_id)
+                .bind(updated_sec)
+                .bind(updated_nsec)
                 .bind(task.id)
                 .bind(TaskStatus::Runnable as i8)
-                .bind(max_runtime_msec)
-                .bind(updated_msec)
+                .bind(i16::from(expected_runs))
+                .bind(expired_sec)
+                .bind(expired_sec)
+                .bind(expired_nsec)
+                .bind(updated_sec)
+                .bind(updated_sec)
+                .bind(updated_nsec)
                 .execute(ex)
                 .await
                 .map_err(sqlite::map_sqlx_error)?
@@ -636,24 +623,30 @@ where
         _ => unreachable!(),
     };
 
-    if rows_affected == 0 && !task_exists(ex, task.id).await? {
-        return Err(DbError::NotFound);
+    if rows_affected == 0 {
+        return Err(if task_exists(ex, task.id).await? {
+            DbError::AlreadyExists
+        } else {
+            DbError::NotFound
+        });
     }
     ensure_one_update(task.id, rows_affected)?;
     Ok(task)
 }
 
 /// Marks the already-stored task `id` as completed with the given `result`.
-/// Missing tasks are ignored because cleanup may delete work during execution.
+/// Returns false if ownership was lost or cleanup deleted the task.  All result writes are
+/// conditional on ownership, including writes after the claim's nominal expiry.
 ///
 /// The task's `updated` timestamp should represent the current time, as it will help
 /// troubleshoot issues after completion.
 pub(crate) async fn set_task_result(
     ex: &mut Executor,
     id: Uuid,
+    claim_id: Uuid,
     result: &TaskResult,
     updated: OffsetDateTime,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     let (status, reason, only_after) = result_to_status(result);
 
     let rows_affected = match ex {
@@ -661,8 +654,11 @@ pub(crate) async fn set_task_result(
         Executor::Postgres(ex) => {
             let query_str = "
                 UPDATE tasks
-                SET status_code = $1, status_reason = $2, updated = $3, only_after = $4
-                WHERE id = $5
+                SET status_code = $1, status_reason = $2, updated = $3, only_after = $4,
+                    last_execution_started = claimed_at, last_execution_finished = $3,
+                    last_execution_code = $1, last_execution_reason = $2,
+                    claim_id = NULL, claimed_at = NULL
+                WHERE id = $5 AND claim_id = $6
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(status as i16)
@@ -670,6 +666,7 @@ pub(crate) async fn set_task_result(
                 .bind(updated)
                 .bind(only_after)
                 .bind(id)
+                .bind(claim_id)
                 .execute(ex)
                 .await
                 .map_err(postgres::map_sqlx_error)?
@@ -685,8 +682,13 @@ pub(crate) async fn set_task_result(
                 UPDATE tasks
                 SET
                     status_code = ?, status_reason = ?, updated_sec = ?, updated_nsec = ?,
-                    only_after_sec = ?, only_after_nsec = ?
-                WHERE id = ?
+                    only_after_sec = ?, only_after_nsec = ?,
+                    last_execution_started_sec = claimed_at_sec,
+                    last_execution_started_nsec = claimed_at_nsec,
+                    last_execution_finished_sec = ?, last_execution_finished_nsec = ?,
+                    last_execution_code = ?, last_execution_reason = ?,
+                    claim_id = NULL, claimed_at_sec = NULL, claimed_at_nsec = NULL
+                WHERE id = ? AND claim_id = ?
             ";
             sqlx::query(AssertSqlSafe(query_str))
                 .bind(status as i8)
@@ -695,7 +697,12 @@ pub(crate) async fn set_task_result(
                 .bind(updated_nsec)
                 .bind(only_after.map(|(sec, _nsec)| sec))
                 .bind(only_after.map(|(_sec, nsec)| nsec))
+                .bind(updated_sec)
+                .bind(updated_nsec)
+                .bind(status as i8)
+                .bind(reason)
                 .bind(id)
+                .bind(claim_id)
                 .execute(ex)
                 .await
                 .map_err(sqlite::map_sqlx_error)?
@@ -709,5 +716,5 @@ pub(crate) async fn set_task_result(
     if rows_affected != 0 {
         ensure_one_update(id, rows_affected)?;
     }
-    Ok(())
+    Ok(rows_affected == 1)
 }

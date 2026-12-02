@@ -352,17 +352,18 @@ mod tests {
 
         let task = MockTask { id: 123, ..Default::default() };
         let id = context.client.enqueue(&mut context.ex().await, &task).await.unwrap();
-        let started = context.clock.now_utc();
-        crate::db::set_task_running(
-            &mut context.ex().await,
-            RunnableTask::new(id, Ok(task), 254),
-            max_runtime,
-            started,
-            u8::MAX,
-        )
-        .await
-        .unwrap();
-
+        for runs in 0..u8::MAX {
+            crate::db::set_task_running(
+                &mut context.ex().await,
+                RunnableTask::new(id, Ok(MockTask { id: 123, ..Default::default() }), runs),
+                max_runtime,
+                context.clock.now_utc(),
+                u8::MAX,
+            )
+            .await
+            .unwrap();
+            context.clock.advance(max_runtime);
+        }
         context.clock.advance(max_runtime + Duration::from_millis(1));
         context.notify_workers(1).await;
         let result =

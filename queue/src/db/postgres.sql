@@ -40,6 +40,14 @@ CREATE TABLE IF NOT EXISTS tasks (
     -- The earliest time the task is allowed to run.
     only_after TIMESTAMPTZ,
 
+    -- Claim ownership and execution history are independent of scheduling updates.
+    claim_id UUID,
+    claimed_at TIMESTAMPTZ,
+    last_execution_started TIMESTAMPTZ,
+    last_execution_finished TIMESTAMPTZ,
+    last_execution_code SMALLINT,
+    last_execution_reason TEXT,
+
     CONSTRAINT tasks_runs_range CHECK (runs BETWEEN 0 AND 255),
     CONSTRAINT tasks_status_code_valid CHECK (status_code IN (1, 2, 3, 4))
 );

@@ -97,6 +97,19 @@ impl Default for WorkerOptions {
     }
 }
 
+/// Outcome of an execution or a claim that no longer belongs to this worker.
+#[derive(Debug)]
+#[cfg_attr(test, derive(Eq, PartialEq))]
+enum RunResult {
+    /// The current claim recorded its result.
+    Completed(TaskResult),
+    /// A competing worker or cleanup invalidated this claim.
+    LostClaim,
+    /// The handler exited without reporting a result.
+    #[cfg(test)]
+    SimulatedCrash,
+}
+
 /// Runs the runnable `task`, recording state transitions in `db` and using `clock` to stamp
 /// them.
 ///
@@ -119,7 +132,7 @@ async fn run_task<Exec, ExecFut, T>(
     retry_on_error_delay: Duration,
     db: Arc<dyn Db + Send + Sync>,
     clock: Arc<dyn Clock + Send + Sync>,
-) -> DriverResult<Option<TaskResult>>
+) -> DriverResult<RunResult>
 where
     Exec: Fn(T) -> ExecFut,
     ExecFut: Future<Output = ExecResult>,
@@ -140,10 +153,11 @@ where
     .await
     {
         Ok(task) => task,
-        Err(DbError::NotFound) => return Ok(Some(TaskResult::Done(None))),
+        Err(DbError::AlreadyExists | DbError::NotFound) => return Ok(RunResult::LostClaim),
         Err(e) => return Err(e.into()),
     };
 
+    let claim_id = task.claim_id;
     let result = if exhausted {
         TaskResult::Abandoned(format!(
             "Attempted to run {} times, but max_runs is {}",
@@ -172,7 +186,7 @@ where
                 Err(ExecError::SimulatedCrash) => {
                     // If we want to simulate a crash during execution, return now before committing
                     // any result to the database.
-                    return Ok(None);
+                    return Ok(RunResult::SimulatedCrash);
                 }
             },
             Err(e) => TaskResult::Abandoned(format!("JSON deserialization failed: {}", e)),
@@ -187,9 +201,11 @@ where
     // TODO(jmmv): Consider adding some form of retries here given the criticality of the situation
     // to minimize the chances of this being a problem.  And also expose the `runs` counter to the
     // task so that it can decide whether it actually wants to retry non-idempotent steps.
-    db::set_task_result(&mut db.ex().await?, id, &result, clock.now_utc()).await?;
-
-    Ok(Some(result))
+    if db::set_task_result(&mut db.ex().await?, id, claim_id, &result, clock.now_utc()).await? {
+        Ok(RunResult::Completed(result))
+    } else {
+        Ok(RunResult::LostClaim)
+    }
 }
 
 /// Performs one cycle to process tasks from the queue until no more runnable tasks are found.
@@ -243,22 +259,19 @@ where
         let results = join_all(futures).await;
         for (id, result) in ids.into_iter().zip(results) {
             match result {
-                Ok(Some(result)) => {
+                Ok(RunResult::Completed(result)) => {
                     info!("Task {}: finished with {:?}", id, result);
                 }
 
-                Ok(None) => {
-                    // If we are simulating a crash, abort processing of this whole loop early.
-                    // This isn't exactly what would happen in real life, but attempting to panic
-                    // in the task handler and trying to gracefully handle this condition is
-                    // pretty difficult.
-                    if cfg!(test) {
-                        warn!("Task {}: simulated crash", id);
-                        failed += 1;
-                        break;
-                    } else {
-                        unreachable!("Simulated crashes should only happen in tests");
-                    }
+                Ok(RunResult::LostClaim) => {
+                    info!("Task {}: claim no longer owned; skipped stale work or result", id);
+                }
+
+                #[cfg(test)]
+                Ok(RunResult::SimulatedCrash) => {
+                    warn!("Task {}: simulated crash", id);
+                    failed += 1;
+                    break;
                 }
 
                 Err(e) => {
@@ -405,7 +418,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(Some(TaskResult::Done(None)), result);
+        assert_eq!(RunResult::LostClaim, result);
         assert!(db::get_tasks::<u8>(&mut db.ex().await.unwrap()).await.unwrap().is_empty());
     }
 

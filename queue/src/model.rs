@@ -162,7 +162,7 @@ impl<T: Send + Sync> RunnableTask<T> {
     /// are claimed without charging another attempt so the worker can abandon them.
     pub(crate) fn try_run(self, max_runs: u8) -> RunningTask<T> {
         let runs = if self.runs < max_runs { self.runs + 1 } else { self.runs };
-        RunningTask { id: self.id, json_task: self.json_task, runs }
+        RunningTask { id: self.id, json_task: self.json_task, runs, claim_id: Uuid::new_v4() }
     }
 
     /// Extracts the deserialized task in order to inspect it.
@@ -178,6 +178,9 @@ impl<T: Send + Sync> RunnableTask<T> {
 /// function to produce a task result.
 #[cfg_attr(test, derive(Debug))]
 pub struct RunningTask<T: Send + Sync> {
+    /// Ownership token for this particular execution claim.
+    pub(crate) claim_id: Uuid,
+
     /// Unique identifier of the task.
     pub(crate) id: Uuid,
 
