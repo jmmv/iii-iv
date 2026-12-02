@@ -21,20 +21,14 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Task status as stored in the database.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(i8)]
 pub(super) enum TaskStatus {
-    /// The task is either new or running.
-    ///
-    /// The `runs` field of the task can be used to distinguish between the two statuses.
-    ///
-    /// Even though a task may be marked as runnable, it should only be attempted to run if
-    /// either it is new (`runs == 0`) or if it can be retried.  Retryable tasks are those
-    /// that asked to be retried or those that can be declared as lost (their `updated`
-    /// timestamp is older than the maximum allowed runtime for the task).
+    /// The task is pending or claimed.  Claim ownership and timing distinguish the two;
+    /// `only_after` determines when an unclaimed task becomes eligible.
     Runnable = 1,
 
-    /// The task completed successfully.  The `reason` will not be present.
+    /// The task completed successfully.  The `reason` may hold a completion message.
     Done = 2,
 
     /// The task failed and the reason for the failure is in `reason`.

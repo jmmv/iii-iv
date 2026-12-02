@@ -45,6 +45,17 @@ CREATE TABLE IF NOT EXISTS tasks (
     only_after_sec INTEGER,
     only_after_nsec INTEGER,
 
+    -- Claim ownership and execution history are independent of scheduling updates.
+    claim_id UUID,
+    claimed_at_sec INTEGER,
+    claimed_at_nsec INTEGER,
+    last_execution_started_sec INTEGER,
+    last_execution_started_nsec INTEGER,
+    last_execution_finished_sec INTEGER,
+    last_execution_finished_nsec INTEGER,
+    last_execution_code INTEGER,
+    last_execution_reason TEXT,
+
     CONSTRAINT tasks_runs_range CHECK (runs BETWEEN 0 AND 255),
     CONSTRAINT tasks_status_code_valid CHECK (status_code IN (1, 2, 3, 4)),
     CONSTRAINT only_after CHECK (

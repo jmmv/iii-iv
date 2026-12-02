@@ -17,7 +17,7 @@
 
 use crate::db::*;
 use crate::model::{RunnableTask, TaskResult};
-use iii_iv_core::db::{DbError, Executor};
+use iii_iv_core::db::{DbError, Executor, sqlite as sq};
 use serde::de::{self, Visitor};
 use serde::ser::{self, SerializeStruct};
 use serde::{Deserialize, Serialize};
@@ -106,6 +106,54 @@ async fn put_new_mock_task(
     put_new_task(ex, &task, created, only_after).await.unwrap()
 }
 
+/// Seeds counters to exercise the persisted counter range without hundreds of executions.
+async fn seed_runs(ex: &mut Executor, id: Uuid, runs: u8) {
+    match ex {
+        Executor::Postgres(ex) => {
+            sqlx::query("UPDATE tasks SET runs = $1 WHERE id = $2")
+                .bind(i16::from(runs))
+                .bind(id)
+                .execute(ex)
+                .await
+                .unwrap();
+        }
+        Executor::Sqlite(ex) => {
+            sqlx::query("UPDATE tasks SET runs = ? WHERE id = ?")
+                .bind(i16::from(runs))
+                .bind(id)
+                .execute(ex)
+                .await
+                .unwrap();
+        }
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    }
+}
+
+/// Finishes the current claim when ownership itself is irrelevant to a test.
+async fn finish_task(
+    ex: &mut Executor,
+    id: Uuid,
+    result: &TaskResult,
+    now: OffsetDateTime,
+) -> DbResult<bool> {
+    let claim: Option<Option<Uuid>> = match ex {
+        Executor::Postgres(ex) => sqlx::query_scalar("SELECT claim_id FROM tasks WHERE id = $1")
+            .bind(id)
+            .fetch_optional(ex)
+            .await
+            .unwrap(),
+        Executor::Sqlite(ex) => sqlx::query_scalar("SELECT claim_id FROM tasks WHERE id = ?")
+            .bind(id)
+            .fetch_optional(ex)
+            .await
+            .unwrap(),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    };
+    set_task_result(ex, id, claim.flatten().unwrap_or(Uuid::nil()), result, now).await
+}
+
 /// Enqueues a task that is running or has finished running with a data value `i` into the
 /// database.  `runs` indicates how many runs we expect to be recorded for the task, and the
 /// optional `result` indicates whether the task has completed or not.
@@ -129,11 +177,12 @@ async fn put_active_task(
 
     let id = put_new_task(ex, &task, created, None).await.unwrap();
 
+    seed_runs(ex, id, runs - 1).await;
     set_task_running(ex, RunnableTask::new(id, Ok(task), runs - 1), max_runtime, updated, u8::MAX)
         .await
         .unwrap();
     if let Some(result) = result {
-        set_task_result(ex, id, result, updated).await.unwrap();
+        finish_task(ex, id, result, updated).await.unwrap();
     }
 
     id
@@ -321,21 +370,21 @@ async fn test_set_task_running_fails_if_already_running(ex: &mut Executor) {
         ex,
         RunnableTask::new(id, Ok(MockTask { i: 0 }), 0),
         max_runtime,
-        now + max_runtime,
+        now + max_runtime - Duration::from_micros(1),
         u8::MAX,
     )
     .await
     {
-        Err(DbError::BackendError(e)) => assert!(e.contains("already running")),
+        Err(DbError::AlreadyExists) => (),
         e => panic!("Expected not found error, but got: {:?}", e),
     }
 
-    // Try to mark the task as running again after its `max_runtime` has elapsed, which must work.
+    // A fresh candidate can reclaim at the exact expiry boundary.
     set_task_running(
         ex,
-        RunnableTask::new(id, Ok(MockTask { i: 0 }), 0),
+        RunnableTask::new(id, Ok(MockTask { i: 0 }), 1),
         max_runtime,
-        now + max_runtime + Duration::from_millis(1),
+        now + max_runtime,
         u8::MAX,
     )
     .await
@@ -363,7 +412,7 @@ async fn test_set_task_running_fails_if_already_completed(ex: &mut Executor) {
         )
         .await
         {
-            Err(DbError::BackendError(e)) => assert!(e.contains("already running/done")),
+            Err(DbError::AlreadyExists) => (),
             e => panic!("Expected not found error, but got: {:?}", e),
         }
     }
@@ -375,6 +424,7 @@ async fn test_set_task_running_retry_count_range(ex: &mut Executor) {
 
     for runs in [127, 128, 255] {
         let id = put_new_mock_task(ex, u32::from(runs), now, None).await;
+        seed_runs(ex, id, runs - 1).await;
         let started = set_task_running(
             ex,
             RunnableTask::new(id, Ok(MockTask { i: u32::from(runs) }), runs - 1),
@@ -407,6 +457,7 @@ async fn test_set_task_running_claims_exhausted_counter(ex: &mut Executor) {
     let now = datetime!(2026-11-01 07:20 UTC);
     let id = put_new_mock_task(ex, 0, now, None).await;
 
+    seed_runs(ex, id, 254).await;
     set_task_running(
         ex,
         RunnableTask::new(id, Ok(MockTask { i: 0 }), 254),
@@ -588,7 +639,7 @@ async fn test_retry_timestamp_pre_epoch_round_trip(ex: &mut Executor) {
     )
     .await
     .unwrap();
-    set_task_result(
+    finish_task(
         ex,
         id,
         &TaskResult::Retry(retry_at, "retry later".to_owned()),
@@ -623,7 +674,7 @@ async fn test_cleanup_all_statuses(ex: &mut Executor) {
         if task.i != 99 {
             delete_task(ex, id).await.unwrap();
             delete_task(ex, id).await.unwrap();
-            set_task_result(ex, id, &TaskResult::Done(None), now).await.unwrap();
+            finish_task(ex, id, &TaskResult::Done(None), now).await.unwrap();
         }
     }
     assert_eq!(vec![(keep, MockTask { i: 99 })], get_tasks::<MockTask>(ex).await.unwrap());
@@ -646,12 +697,158 @@ async fn test_cleanup_deserialization_failure(ex: &mut Executor) {
     assert_eq!(1, get_tasks::<serde_json::Value>(ex).await.unwrap().len());
 }
 
+/// Reads the latest recorded execution without depending on scheduling timestamps.
+async fn execution_history(
+    ex: &mut Executor,
+    id: Uuid,
+) -> (Option<i16>, Option<String>, Option<OffsetDateTime>) {
+    match ex {
+        Executor::Postgres(ex) => {
+            sqlx::query_as("SELECT last_execution_code, last_execution_reason, last_execution_finished FROM tasks WHERE id = $1")
+                .bind(id).fetch_one(ex).await.unwrap()
+        }
+        Executor::Sqlite(ex) => {
+            let (code, reason, sec, nsec): (Option<i16>, Option<String>, Option<i64>, Option<i64>) =
+                sqlx::query_as("SELECT last_execution_code, last_execution_reason, last_execution_finished_sec, last_execution_finished_nsec FROM tasks WHERE id = ?")
+                    .bind(id).fetch_one(ex).await.unwrap();
+            (code, reason, sec.zip(nsec).map(|(sec, nsec)| sq::build_timestamp(sec, nsec).unwrap()))
+        }
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    }
+}
+
+async fn test_claim_ownership_and_retry_eligibility(ex: &mut Executor) {
+    let now = datetime!(2026-12-01 12:00 UTC);
+    let runtime = Duration::from_secs(300);
+    let id = put_new_mock_task(ex, 1, now, None).await;
+    let candidate = || RunnableTask::new(id, Ok(MockTask { i: 1 }), 0);
+    let first = set_task_running(ex, candidate(), runtime, now, 5).await.unwrap();
+    assert!(matches!(
+        set_task_running(ex, candidate(), runtime, now, 5).await,
+        Err(DbError::AlreadyExists)
+    ));
+    assert!(
+        get_runnable_tasks::<MockTask>(ex, 1, runtime, now + runtime - Duration::from_micros(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let mut tasks = get_runnable_tasks::<MockTask>(ex, 1, runtime, now + runtime).await.unwrap();
+    let second =
+        set_task_running(ex, tasks.pop().unwrap(), runtime, now + runtime, 5).await.unwrap();
+    assert_eq!(2, second.runs);
+    assert_ne!(first.claim_id, second.claim_id);
+    assert!(
+        !set_task_result(ex, id, first.claim_id, &TaskResult::Done(None), now + runtime)
+            .await
+            .unwrap()
+    );
+    assert!(get_result(ex, id).await.unwrap().is_none());
+    let retry_at = now + runtime + Duration::from_secs(1);
+    let retry = TaskResult::Retry(retry_at, "real failure".to_owned());
+    assert!(set_task_result(ex, id, second.claim_id, &retry, now + runtime).await.unwrap());
+    assert!(
+        !set_task_result(
+            ex,
+            id,
+            second.claim_id,
+            &TaskResult::Failed("duplicate".to_owned()),
+            retry_at
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(
+        (Some(1), Some("real failure".to_owned()), Some(now + runtime)),
+        execution_history(ex, id).await
+    );
+    assert!(
+        get_runnable_tasks::<MockTask>(ex, 1, runtime, retry_at - Duration::from_micros(1))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Recheck eligibility even if the caller retained a candidate from before the retry.
+    assert!(matches!(
+        set_task_running(
+            ex,
+            RunnableTask::new(id, Ok(MockTask { i: 1 }), 2),
+            runtime,
+            retry_at - Duration::from_micros(1),
+            5
+        )
+        .await,
+        Err(DbError::AlreadyExists)
+    ));
+    let mut tasks = get_runnable_tasks::<MockTask>(ex, 1, runtime, retry_at).await.unwrap();
+    assert_eq!(2, tasks[0].runs);
+    let third = set_task_running(ex, tasks.pop().unwrap(), runtime, retry_at, 5).await.unwrap();
+    assert_eq!(3, third.runs);
+    assert_eq!(
+        (Some(1), Some("real failure".to_owned()), Some(now + runtime)),
+        execution_history(ex, id).await
+    );
+}
+
+async fn test_result_write_failure_retains_claim(ex: &mut Executor) {
+    let now = datetime!(2026-12-01 13:00 UTC);
+    let runtime = Duration::from_secs(300);
+    let id = put_new_mock_task(ex, 1, now, None).await;
+    let task =
+        set_task_running(ex, RunnableTask::new(id, Ok(MockTask { i: 1 }), 0), runtime, now, 5)
+            .await
+            .unwrap();
+    match ex {
+        Executor::Postgres(ex) => {
+            sqlx::query("ALTER TABLE tasks ADD CONSTRAINT reject_result CHECK (status_code != 2)")
+                .execute(ex)
+                .await
+                .unwrap();
+        }
+        Executor::Sqlite(ex) => {
+            sqlx::query("CREATE TEMP TRIGGER reject_result BEFORE UPDATE ON tasks WHEN NEW.status_code = 2 BEGIN SELECT RAISE(ABORT, 'simulated persistence failure'); END")
+                .execute(ex).await.unwrap();
+        }
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    }
+    assert!(set_task_result(ex, id, task.claim_id, &TaskResult::Done(None), now).await.is_err());
+    assert!(get_runnable_tasks::<MockTask>(ex, 1, runtime, now).await.unwrap().is_empty());
+    assert_eq!((None, None, None), execution_history(ex, id).await);
+    let mut tasks = get_runnable_tasks::<MockTask>(ex, 1, runtime, now + runtime).await.unwrap();
+    assert_eq!(1, tasks[0].runs);
+    match ex {
+        Executor::Postgres(ex) => {
+            sqlx::query("ALTER TABLE tasks DROP CONSTRAINT reject_result")
+                .execute(ex)
+                .await
+                .unwrap();
+        }
+        Executor::Sqlite(ex) => {
+            sqlx::query("DROP TRIGGER reject_result").execute(ex).await.unwrap();
+        }
+        #[allow(unreachable_patterns)]
+        _ => unreachable!(),
+    }
+    let recovered =
+        set_task_running(ex, tasks.pop().unwrap(), runtime, now + runtime, 5).await.unwrap();
+    assert_eq!(2, recovered.runs);
+    assert!(
+        set_task_result(ex, id, recovered.claim_id, &TaskResult::Done(None), now + runtime)
+            .await
+            .unwrap()
+    );
+}
+
 macro_rules! generate_db_tests [
     ( $setup:expr $(, #[$extra:meta] )? ) => {
         iii_iv_core::db::testutils::generate_tests!(
             $(#[$extra],)?
             $setup,
             $crate::db::tests,
+            test_claim_ownership_and_retry_eligibility,
+            test_result_write_failure_retains_claim,
             test_cleanup_all_statuses,
             test_cleanup_deserialization_failure,
             test_put_get_runnable_all_new,
